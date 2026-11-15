@@ -1,6 +1,6 @@
 Name:           lgl-eacv2-checker
 Version:        0.1.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Fedora EAC v2 boot security readiness checker
 
 License:        MIT
@@ -55,6 +55,9 @@ appstreamcli validate --no-net %{buildroot}%{_datadir}/metainfo/com.linuxgamerli
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Sun Nov 15 2026 LinuxGamerLife - 0.1.0-2
+- Add live GTK theme, accent colour, user CSS, and monospace font updates
+
 * Sun Nov 15 2026 LinuxGamerLife - 0.1.0-1
 - Initial beta release
 - Add read-only Fedora, kernel provenance, UEFI, lockdown, kexec, IOMMU, and LSM checks
