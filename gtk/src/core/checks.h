@@ -14,6 +14,7 @@ namespace ec {
 [[nodiscard]] CheckResult check_uefi(const FileReader& files);
 [[nodiscard]] CheckResult check_lockdown(const FileReader& files);
 [[nodiscard]] CheckResult check_kexec(const FileReader& files);
+[[nodiscard]] CheckResult check_eac_cmdline(const FileReader& files);
 [[nodiscard]] CheckResult check_lsms(const FileReader& files);
 [[nodiscard]] CheckResult check_iommu(const FileReader& files);
 [[nodiscard]] std::vector<CheckResult> run_initial_checks(const FileReader& files,

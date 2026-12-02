@@ -51,6 +51,20 @@ std::vector<std::string> split(const std::string& value, const char delimiter) {
     return fields;
 }
 
+std::optional<std::string> cmdline_value(const std::string& command_line,
+                                         const std::string& key) {
+    const std::string prefix = key + "=";
+    std::istringstream input(command_line);
+    std::string token;
+    std::optional<std::string> value;
+    while (input >> token) {
+        if (token.starts_with(prefix)) {
+            value = token.substr(prefix.size());
+        }
+    }
+    return value;
+}
+
 std::string command_error(const CommandOutput& output) {
     if (!output.launch_error.empty()) {
         return output.launch_error;
@@ -345,36 +359,188 @@ CheckResult check_kexec(const FileReader& files) {
               "ls -l /proc/sys/kernel/kexec_load_disabled"},
              {"Show the running kernel version", "uname -r"}});
     }
-    if (trim(*value) == "1") {
-        return {"kexec", "Kexec loading", CheckStatus::Pass, "Kexec loading is disabled.",
-                "Evidence: kernel.kexec_load_disabled=1.", std::nullopt};
+    const auto command_line = files.read("/proc/cmdline");
+    if (!command_line) {
+        return unavailable(
+            "kexec", "Kexec loading", "The kernel command line was unavailable.",
+            "Run the commands below as your normal user. They check whether /proc is available "
+            "and show the options used to start this boot.\n\n"
+            "The game requires the boot option sysctl.kernel.kexec_load_disabled=1, so this check "
+            "cannot pass without reading /proc/cmdline.",
+            {{"Confirm that /proc is available", "mountpoint /proc"},
+             {"Show the options used to start this boot", "cat /proc/cmdline"},
+             {"Check whether the command-line file exists", "ls -l /proc/cmdline"}});
     }
-    return {"kexec",
-            "Kexec loading",
+    const std::string boot_option{"sysctl.kernel.kexec_load_disabled=1"};
+    const bool boot_option_present =
+        cmdline_value(*command_line, "sysctl.kernel.kexec_load_disabled") == "1";
+    const auto runtime_value = trim(*value);
+
+    if (boot_option_present && runtime_value == "1") {
+        return {"kexec",
+                "Kexec loading",
+                CheckStatus::Pass,
+                "Kexec loading is disabled.",
+                "Evidence: boot option " + boot_option +
+                    " is present in /proc/cmdline and kernel.kexec_load_disabled=1.",
+                std::nullopt};
+    }
+
+    std::string intro;
+    std::string summary;
+    std::string details;
+    std::vector<SuggestedCommand> commands{
+        {"Check whether Fedora crash recovery is enabled", "systemctl is-enabled kdump.service"},
+        {"Turn off Fedora crash recovery", "sudo systemctl disable --now kdump.service"},
+        {"Add the boot option that disables kexec",
+         "sudo grubby --update-kernel=ALL --args=\"sysctl.kernel.kexec_load_disabled=1\""},
+        {"Verify the boot option after restart",
+         "tr ' ' '\\n' < /proc/cmdline | grep -Fx 'sysctl.kernel.kexec_load_disabled=1'"},
+        {"Verify the runtime setting after restart", "sysctl kernel.kexec_load_disabled"}};
+
+    if (boot_option_present) {
+        summary =
+            "The boot option is present but the running kernel does not have kexec disabled.";
+        details = "Observed kernel.kexec_load_disabled=" + runtime_value + ". Boot option " +
+                  boot_option + " is present in /proc/cmdline.";
+        intro =
+            "The boot option is present, but something later in startup re-enabled kexec. A "
+            "running kdump service or another sysctl file can override the setting. If the steps "
+            "below do not fix this, run “Find other settings that change kexec” and correct only "
+            "the conflicting setting.\n\n";
+        commands.push_back({"Find other settings that change kexec",
+                            "grep -rs kexec /etc/sysctl.conf /etc/sysctl.d"});
+    } else if (runtime_value == "1") {
+        summary = "Kexec is disabled at runtime but not at boot.";
+        details = "Observed kernel.kexec_load_disabled=1. Boot option " + boot_option +
+                  " is not present in /proc/cmdline.";
+        intro =
+            "The running kernel has kexec disabled, but this boot did not start with the required "
+            "option. The game checks the boot options, so a runtime setting on its own is not "
+            "enough.\n\n";
+    } else {
+        summary = "Kexec loading is not disabled.";
+        details = "Observed kernel.kexec_load_disabled=" + runtime_value + ". Boot option " +
+                  boot_option + " is not present in /proc/cmdline.";
+    }
+
+    const std::string remediation =
+        intro +
+        "1. Run “Check whether Fedora crash recovery is enabled” below.\n\n"
+        "• If it prints enabled, Fedora is using kdump to save diagnostic information after a "
+        "kernel crash. To continue with this EAC-oriented setup, run “Turn off Fedora crash "
+        "recovery”. This does not delete personal files, but Fedora will no longer save a kernel "
+        "crash dump. If you need crash dumps for troubleshooting, leave kdump enabled and accept "
+        "that this check will not pass.\n\n"
+        "• If it prints disabled or not-found, continue to step 2.\n\n"
+        "2. Run “Add the boot option that disables kexec”. Enter your administrator password when "
+        "sudo asks for it. This adds sysctl.kernel.kexec_load_disabled=1 to the kernel command "
+        "line for all installed kernels. A file named /etc/sysctl.d/90-lgl-disable-kexec.conf "
+        "from an earlier version of this checker is now redundant but harmless.\n\n"
+        "3. Save your work and restart the computer from the desktop menu.\n\n"
+        "4. After signing in, run “Verify the boot option after restart”. It should print "
+        "sysctl.kernel.kexec_load_disabled=1.\n\n"
+        "5. Run “Verify the runtime setting after restart”. It should print "
+        "kernel.kexec_load_disabled = 1.\n\n"
+        "6. Open this checker again.";
+
+    return {"kexec", "Kexec loading", CheckStatus::Fail, std::move(summary), std::move(details),
+            remediation, std::move(commands)};
+}
+
+CheckResult check_eac_cmdline(const FileReader& files) {
+    const auto command_line = files.read("/proc/cmdline");
+    if (!command_line) {
+        return unavailable(
+            "cmdline", "EAC boot options", "The kernel command line was unavailable.",
+            "Run the commands below as your normal user. They check whether /proc is available "
+            "and show the options used to start this boot.\n\n"
+            "The game reads the options used at boot, so this check cannot pass without reading "
+            "/proc/cmdline.",
+            {{"Show the options used to start this boot", "cat /proc/cmdline"},
+             {"Check whether the command-line file exists", "ls -l /proc/cmdline"},
+             {"Confirm that /proc is available", "mountpoint /proc"}});
+    }
+    const auto cpuinfo = files.read("/proc/cpuinfo");
+    if (!cpuinfo) {
+        return unavailable(
+            "cmdline", "EAC boot options", "The CPU information was unavailable.",
+            "Run the commands below as your normal user. The CPU vendor decides whether the "
+            "intel_iommu=on boot option is required, so this check cannot decide which options "
+            "to require without reading /proc/cpuinfo.",
+            {{"Show the CPU vendor", "grep -m1 vendor_id /proc/cpuinfo"},
+             {"Show the options used to start this boot", "cat /proc/cmdline"},
+             {"Show the machine architecture", "uname -m"}});
+    }
+
+    const bool intel = cpuinfo->find("GenuineIntel") != std::string::npos;
+    const std::string vendor = intel ? "Intel" : "AMD";
+    std::vector<std::string> required{"lockdown=integrity", "iommu.passthrough=0"};
+    if (intel) {
+        required.emplace_back("intel_iommu=on");
+    }
+    required.emplace_back("sysctl.kernel.kexec_load_disabled=1");
+
+    std::vector<std::string> missing;
+    for (const auto& token : required) {
+        const auto separator = token.find('=');
+        const auto key = token.substr(0, separator);
+        const auto expected = token.substr(separator + 1);
+        if (cmdline_value(*command_line, key) != expected) {
+            missing.push_back(token);
+        }
+    }
+
+    if (missing.empty()) {
+        std::string tokens;
+        for (const auto& token : required) {
+            tokens += (tokens.empty() ? "" : ", ") + token;
+        }
+        return {"cmdline", "EAC boot options", CheckStatus::Pass,
+                "The required EAC boot options are present.",
+                "Required boot options: " + tokens + ".\nDetected vendor: " + vendor + ".",
+                std::nullopt};
+    }
+
+    std::string missing_list;
+    std::string grubby_args;
+    for (const auto& token : missing) {
+        missing_list += (missing_list.empty() ? "" : ", ") + token;
+        grubby_args += (grubby_args.empty() ? "" : " ") + token;
+    }
+    std::vector<SuggestedCommand> commands{
+        {"Add the missing EAC boot options",
+         "sudo grubby --update-kernel=ALL --args=\"" + grubby_args + "\""},
+        {"Restart the computer", "systemctl reboot"},
+        {"Show the boot options after restart", "cat /proc/cmdline"}};
+    for (const auto& token : missing) {
+        commands.push_back({"Verify the " + token + " boot option",
+                            "tr ' ' '\\n' < /proc/cmdline | grep -Fx '" + token + "'"});
+    }
+
+    const std::string remediation =
+        "Easy Anti-Cheat reads the kernel command line used at boot. Changing a runtime sysctl "
+        "value or adding a sysctl.d drop-in does not change that command line, so neither is "
+        "enough for this check.\n\n"
+        "1. Run “Add the missing EAC boot options” below. Enter your administrator password when "
+        "sudo asks for it. It adds only the missing options to the kernel command line for all "
+        "installed kernels.\n\n"
+        "2. Save your work and restart the computer from the desktop menu.\n\n"
+        "3. After signing in, run each “Verify the ...” command below. Each should print the "
+        "matching boot option.\n\n"
+        "4. Open this checker again.\n\n"
+        "Lockdown integrity can stop unsigned DKMS or NVIDIA kernel modules from loading. If you "
+        "rely on them, make sure they are signed or supplied by a source that supports Secure "
+        "Boot. A file named /etc/sysctl.d/90-lgl-disable-kexec.conf from an earlier version of "
+        "this checker is redundant but harmless.";
+
+    return {"cmdline",
+            "EAC boot options",
             CheckStatus::Fail,
-            "Kexec loading is not disabled.",
-            "Observed kernel.kexec_load_disabled=" + trim(*value) + ".",
-            "1. Run “Check whether Fedora crash recovery is enabled” below.\n\n"
-            "• If it prints enabled, Fedora is using kdump to save diagnostic information after "
-            "a kernel crash. To continue with this EAC-oriented setup, run “Turn off Fedora crash "
-            "recovery”. This does not delete personal files, but Fedora will no longer save a "
-            "kernel crash dump. If you need crash dumps for troubleshooting, leave kdump enabled "
-            "and accept that this check will not pass.\n\n"
-            "• If it prints disabled or not-found, continue to step 2.\n\n"
-            "2. Run “Create the setting that disables kexec”. Enter your administrator password "
-            "when sudo asks for it.\n\n"
-            "3. Save your work and restart the computer from the desktop menu.\n\n"
-            "4. After signing in, run “Verify the setting after restart”. It should print:\n"
-            "kernel.kexec_load_disabled = 1\n\n"
-            "5. Open this checker again.",
-            {{"Check whether Fedora crash recovery is enabled",
-              "systemctl is-enabled kdump.service"},
-             {"Turn off Fedora crash recovery",
-              "sudo systemctl disable --now kdump.service"},
-             {"Create the setting that disables kexec",
-              "printf '%s\\n' 'kernel.kexec_load_disabled = 1' | sudo tee "
-              "/etc/sysctl.d/90-lgl-disable-kexec.conf"},
-             {"Verify the setting after restart", "sysctl kernel.kexec_load_disabled"}}};
+            "One or more required EAC boot options are missing.",
+            "Missing: " + missing_list + ". Detected vendor: " + vendor + ".",
+            remediation,
+            std::move(commands)};
 }
 
 CheckResult check_lsms(const FileReader& files) {
@@ -515,12 +681,13 @@ CheckResult check_iommu(const FileReader& files) {
 std::vector<CheckResult> run_initial_checks(const FileReader& files,
                                             const CommandRunner& commands) {
     std::vector<CheckResult> results;
-    results.reserve(7);
+    results.reserve(8);
     results.push_back(check_platform(files));
     results.push_back(check_kernel(files, commands));
     results.push_back(check_uefi(files));
     results.push_back(check_lockdown(files));
     results.push_back(check_kexec(files));
+    results.push_back(check_eac_cmdline(files));
     results.push_back(check_iommu(files));
     results.push_back(check_lsms(files));
     return results;

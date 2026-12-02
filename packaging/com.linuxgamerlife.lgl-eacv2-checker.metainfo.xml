@@ -17,6 +17,7 @@
   <content_rating type="oars-1.1"/>
   <url type="homepage">https://github.com/linuxgamerlife/lgl-eacv2-checker</url>
   <releases>
+    <release version="0.2.0" date="2026-12-02"/>
     <release version="0.1.0" date="2026-11-15"/>
   </releases>
 </component>

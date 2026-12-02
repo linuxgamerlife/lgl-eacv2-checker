@@ -3,6 +3,7 @@
 
 #include <glib.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <utility>
@@ -141,6 +142,201 @@ void lsm_names_must_match_complete_tokens() {
     g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Fail));
 }
 
+void kexec_requires_boot_option() {
+    Fixture fixture;
+    fixture.write("proc/sys/kernel/kexec_load_disabled", "1\n");
+    fixture.write("proc/cmdline",
+                  "BOOT_IMAGE=/vmlinuz-6.18.9 root=/dev/mapper/fedora-root ro\n");
+    const auto result = ec::check_kexec(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Fail));
+    g_assert_true(result.summary.find("runtime") != std::string::npos);
+    g_assert_true(result.details.find("not present in /proc/cmdline") != std::string::npos);
+    g_assert_true(result.remediation.has_value());
+    const bool has_grubby_command =
+        std::ranges::any_of(result.commands, [](const ec::SuggestedCommand& command) {
+            return command.command.find("grubby") != std::string::npos;
+        });
+    g_assert_true(has_grubby_command);
+}
+
+void kexec_passes_with_boot_option_and_runtime() {
+    Fixture fixture;
+    fixture.write("proc/sys/kernel/kexec_load_disabled", "1\n");
+    fixture.write("proc/cmdline",
+                  "BOOT_IMAGE=/vmlinuz-6.18.9 root=/dev/mapper/fedora-root ro "
+                  "sysctl.kernel.kexec_load_disabled=1\n");
+    const auto result = ec::check_kexec(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Pass));
+    g_assert_true(result.details.find("is present in /proc/cmdline") != std::string::npos);
+    g_assert_true(result.details.find("kernel.kexec_load_disabled=1") != std::string::npos);
+    g_assert_false(result.remediation.has_value());
+}
+
+void kexec_without_cmdline_is_unknown() {
+    Fixture fixture;
+    fixture.write("proc/sys/kernel/kexec_load_disabled", "1\n");
+    const auto result = ec::check_kexec(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==,
+                    static_cast<int>(ec::CheckStatus::Unknown));
+    g_assert_true(result.remediation.has_value());
+    g_assert_false(result.remediation->empty());
+}
+
+void kexec_boot_option_without_runtime_fails() {
+    Fixture fixture;
+    fixture.write("proc/sys/kernel/kexec_load_disabled", "0\n");
+    fixture.write("proc/cmdline", "BOOT_IMAGE=/vmlinuz sysctl.kernel.kexec_load_disabled=1\n");
+    const auto result = ec::check_kexec(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Fail));
+    g_assert_true(result.summary.find("does not have kexec disabled") != std::string::npos);
+    g_assert_true(result.details.find("kernel.kexec_load_disabled=0") != std::string::npos);
+}
+
+void kexec_boot_option_must_be_a_complete_token() {
+    Fixture fixture;
+    fixture.write("proc/sys/kernel/kexec_load_disabled", "1\n");
+    fixture.write("proc/cmdline",
+                  "BOOT_IMAGE=/vmlinuz foo=sysctl.kernel.kexec_load_disabled=1 "
+                  "sysctl.kernel.kexec_load_disabled=0\n");
+    const auto result = ec::check_kexec(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Fail));
+}
+
+void kexec_duplicate_key_uses_last_value() {
+    Fixture fixture;
+    fixture.write("proc/sys/kernel/kexec_load_disabled", "1\n");
+    fixture.write("proc/cmdline",
+                  "BOOT_IMAGE=/vmlinuz sysctl.kernel.kexec_load_disabled=1 "
+                  "sysctl.kernel.kexec_load_disabled=0\n");
+    const auto result = ec::check_kexec(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Fail));
+    g_assert_true(result.details.find("not present in /proc/cmdline") != std::string::npos);
+}
+
+constexpr const char* intel_cpuinfo = "processor\t: 0\nvendor_id\t: GenuineIntel\n";
+constexpr const char* amd_cpuinfo = "processor\t: 0\nvendor_id\t: AuthenticAMD\n";
+constexpr const char* intel_cmdline =
+    "BOOT_IMAGE=/vmlinuz-6.18.9 root=/dev/mapper/fedora-root ro "
+    "lockdown=integrity iommu.passthrough=0 intel_iommu=on "
+    "sysctl.kernel.kexec_load_disabled=1\n";
+
+void eac_cmdline_intel_passes() {
+    Fixture fixture;
+    fixture.write("proc/cpuinfo", intel_cpuinfo);
+    fixture.write("proc/cmdline", intel_cmdline);
+    const auto result = ec::check_eac_cmdline(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Pass));
+    g_assert_true(result.summary.find("required EAC boot options are present") !=
+                  std::string::npos);
+    g_assert_true(result.details.find("Intel") != std::string::npos);
+    g_assert_false(result.remediation.has_value());
+}
+
+void eac_cmdline_amd_passes_without_intel_iommu() {
+    Fixture fixture;
+    fixture.write("proc/cpuinfo", amd_cpuinfo);
+    fixture.write("proc/cmdline",
+                  "BOOT_IMAGE=/vmlinuz-6.18.9 root=/dev/mapper/fedora-root ro "
+                  "lockdown=integrity iommu.passthrough=0 "
+                  "sysctl.kernel.kexec_load_disabled=1\n");
+    const auto result = ec::check_eac_cmdline(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Pass));
+    g_assert_true(result.details.find("AMD") != std::string::npos);
+    g_assert_true(result.details.find("intel_iommu=on") == std::string::npos);
+}
+
+void eac_cmdline_missing_lockdown_fails() {
+    Fixture fixture;
+    fixture.write("proc/cpuinfo", intel_cpuinfo);
+    fixture.write("proc/cmdline",
+                  "BOOT_IMAGE=/vmlinuz-6.18.9 root=/dev/mapper/fedora-root ro "
+                  "iommu.passthrough=0 intel_iommu=on "
+                  "sysctl.kernel.kexec_load_disabled=1\n");
+    const auto result = ec::check_eac_cmdline(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Fail));
+    g_assert_true(result.details.find("Missing: lockdown=integrity") != std::string::npos);
+    const bool only_lockdown =
+        std::ranges::any_of(result.commands, [](const ec::SuggestedCommand& command) {
+            return command.command ==
+                   "sudo grubby --update-kernel=ALL --args=\"lockdown=integrity\"";
+        });
+    g_assert_true(only_lockdown);
+}
+
+void eac_cmdline_missing_passthrough_fails() {
+    Fixture fixture;
+    fixture.write("proc/cpuinfo", intel_cpuinfo);
+    fixture.write("proc/cmdline",
+                  "BOOT_IMAGE=/vmlinuz-6.18.9 root=/dev/mapper/fedora-root ro "
+                  "lockdown=integrity intel_iommu=on "
+                  "sysctl.kernel.kexec_load_disabled=1\n");
+    const auto result = ec::check_eac_cmdline(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Fail));
+    g_assert_true(result.details.find("Missing: iommu.passthrough=0") != std::string::npos);
+    const bool only_passthrough =
+        std::ranges::any_of(result.commands, [](const ec::SuggestedCommand& command) {
+            return command.command ==
+                   "sudo grubby --update-kernel=ALL --args=\"iommu.passthrough=0\"";
+        });
+    g_assert_true(only_passthrough);
+}
+
+void eac_cmdline_missing_kexec_fails() {
+    Fixture fixture;
+    fixture.write("proc/cpuinfo", intel_cpuinfo);
+    fixture.write("proc/cmdline",
+                  "BOOT_IMAGE=/vmlinuz-6.18.9 root=/dev/mapper/fedora-root ro "
+                  "lockdown=integrity iommu.passthrough=0 intel_iommu=on\n");
+    const auto result = ec::check_eac_cmdline(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Fail));
+    g_assert_true(result.details.find("Missing: sysctl.kernel.kexec_load_disabled=1") !=
+                  std::string::npos);
+}
+
+void eac_cmdline_intel_missing_iommu_fails() {
+    Fixture fixture;
+    fixture.write("proc/cpuinfo", intel_cpuinfo);
+    fixture.write("proc/cmdline",
+                  "BOOT_IMAGE=/vmlinuz-6.18.9 root=/dev/mapper/fedora-root ro "
+                  "lockdown=integrity iommu.passthrough=0 "
+                  "sysctl.kernel.kexec_load_disabled=1\n");
+    const auto result = ec::check_eac_cmdline(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Fail));
+    g_assert_true(result.details.find("Missing: intel_iommu=on") != std::string::npos);
+}
+
+void eac_cmdline_without_cmdline_is_unknown() {
+    Fixture fixture;
+    fixture.write("proc/cpuinfo", intel_cpuinfo);
+    const auto result = ec::check_eac_cmdline(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==,
+                    static_cast<int>(ec::CheckStatus::Unknown));
+    g_assert_true(result.remediation.has_value());
+    g_assert_false(result.remediation->empty());
+}
+
+void eac_cmdline_without_cpuinfo_is_unknown() {
+    Fixture fixture;
+    fixture.write("proc/cmdline", intel_cmdline);
+    const auto result = ec::check_eac_cmdline(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==,
+                    static_cast<int>(ec::CheckStatus::Unknown));
+    g_assert_true(result.remediation.has_value());
+    g_assert_false(result.remediation->empty());
+}
+
+void eac_cmdline_duplicate_key_uses_last_value() {
+    Fixture fixture;
+    fixture.write("proc/cpuinfo", intel_cpuinfo);
+    fixture.write("proc/cmdline",
+                  "BOOT_IMAGE=/vmlinuz-6.18.9 root=/dev/mapper/fedora-root ro "
+                  "lockdown=integrity iommu.passthrough=0 intel_iommu=on "
+                  "sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=1\n");
+    const auto result = ec::check_eac_cmdline(fixture.reader());
+    g_assert_cmpint(static_cast<int>(result.status), ==, static_cast<int>(ec::CheckStatus::Fail));
+    g_assert_true(result.details.find("Missing: iommu.passthrough=0") != std::string::npos);
+}
+
 void unknown_dominates_overall() {
     const std::vector<ec::CheckResult> results{
         {"one", "One", ec::CheckStatus::Pass, {}, {}, std::nullopt},
@@ -153,7 +349,7 @@ void every_nonpassing_initial_check_has_guidance() {
     Fixture fixture;
     FakeCommandRunner commands({});
     const auto results = ec::run_initial_checks(fixture.reader(), commands);
-    g_assert_cmpuint(results.size(), ==, 7U);
+    g_assert_cmpuint(results.size(), ==, 8U);
     for (const auto& result : results) {
         if (result.status != ec::CheckStatus::Pass) {
             g_assert_true(result.remediation.has_value());
@@ -178,6 +374,21 @@ int main(int argc, char** argv) {
     g_test_add_func("/checks/kernel-third-party", third_party_kernel_warns);
     g_test_add_func("/checks/kernel-changed", changed_fedora_kernel_fails);
     g_test_add_func("/checks/lockdown", lockdown_requires_selected_integrity);
+    g_test_add_func("/checks/kexec-runtime-only", kexec_requires_boot_option);
+    g_test_add_func("/checks/kexec-boot-and-runtime", kexec_passes_with_boot_option_and_runtime);
+    g_test_add_func("/checks/kexec-unknown-cmdline", kexec_without_cmdline_is_unknown);
+    g_test_add_func("/checks/kexec-boot-only", kexec_boot_option_without_runtime_fails);
+    g_test_add_func("/checks/kexec-exact-token", kexec_boot_option_must_be_a_complete_token);
+    g_test_add_func("/checks/kexec-duplicate-key", kexec_duplicate_key_uses_last_value);
+    g_test_add_func("/checks/cmdline-intel", eac_cmdline_intel_passes);
+    g_test_add_func("/checks/cmdline-amd", eac_cmdline_amd_passes_without_intel_iommu);
+    g_test_add_func("/checks/cmdline-missing-lockdown", eac_cmdline_missing_lockdown_fails);
+    g_test_add_func("/checks/cmdline-missing-passthrough", eac_cmdline_missing_passthrough_fails);
+    g_test_add_func("/checks/cmdline-missing-kexec", eac_cmdline_missing_kexec_fails);
+    g_test_add_func("/checks/cmdline-missing-intel-iommu", eac_cmdline_intel_missing_iommu_fails);
+    g_test_add_func("/checks/cmdline-unknown-cmdline", eac_cmdline_without_cmdline_is_unknown);
+    g_test_add_func("/checks/cmdline-unknown-cpuinfo", eac_cmdline_without_cpuinfo_is_unknown);
+    g_test_add_func("/checks/cmdline-duplicate-key", eac_cmdline_duplicate_key_uses_last_value);
     g_test_add_func("/checks/lsm-fedora-integrity", fedora_ima_and_evm_satisfy_integrity_support);
     g_test_add_func("/checks/lsm-exact-names", lsm_names_must_match_complete_tokens);
     g_test_add_func("/checks/overall-unknown", unknown_dominates_overall);

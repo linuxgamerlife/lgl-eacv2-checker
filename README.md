@@ -60,7 +60,7 @@ The application is a checker, not an installer or configuration tool:
 - It treats missing or inaccessible information as unknown, never as a pass.
 - It does not send telemetry or system information over the network.
 
-The current application version is **0.1.0 beta**.
+The current application version is **0.2.0 beta**.
 
 ---
 
@@ -93,7 +93,8 @@ The source code and issue tracker are available at
 | **Fedora kernel** | Confirms that the running kernel image belongs to Fedora's standard `kernel-core` package and that RPM reports no changed or missing packaged files |
 | **UEFI boot** | Confirms that the current session was started through UEFI by checking `/sys/firmware/efi` |
 | **Kernel lockdown** | Confirms that the running kernel selected lockdown integrity mode |
-| **Kexec loading** | Confirms that `kernel.kexec_load_disabled` is set to `1` |
+| **Kexec loading** | Confirms both the runtime `kernel.kexec_load_disabled` value and the `sysctl.kernel.kexec_load_disabled=1` boot option on the kernel command line for the current boot |
+| **EAC boot options** | Confirms that the boot options EAC requires are present on the kernel command line: `lockdown=integrity` and `iommu.passthrough=0`, plus `intel_iommu=on` on Intel systems and `sysctl.kernel.kexec_load_disabled=1`. AMD IOMMU is enabled by default, so `amd_iommu=on` is not required |
 | **IOMMU** | Checks whether the current boot exposes active IOMMU groups |
 | **Linux Security Modules** | Confirms that `landlock`, `lockdown`, `yama`, and `bpf` are active, with integrity support reported as either `integrity` or Fedora's `ima` and `evm` combination |
 
